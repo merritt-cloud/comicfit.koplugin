@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the version in _meta.lua
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' _meta.lua)
+          if [ -z "$version" ]; then echo "_meta.lua has no version"; exit 1; fi
+          if [ "$TAG" != "v$version" ]; then echo "tag $TAG is not v$version"; exit 1; fi
+
+      - name: Build comicfit.koplugin.zip
+        run: |
+          mkdir -p build/comicfit.koplugin
+          cp _meta.lua main.lua cf_*.lua LICENSE README.md build/comicfit.koplugin/
+          (cd build && zip -q -r -X ../comicfit.koplugin.zip comicfit.koplugin)
+          unzip -l comicfit.koplugin.zip
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v v="${TAG#v}" '
+            /^## / { if (on) exit; on = index($0, "## " v) == 1; next }
+            on' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "See CHANGELOG.md." > notes.md; fi
+          gh release create "$TAG" comicfit.koplugin.zip \
+            --repo "$GITHUB_REPOSITORY" --title "Comic Fit $TAG" --notes-file notes.md

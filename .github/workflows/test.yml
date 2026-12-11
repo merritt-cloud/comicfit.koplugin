@@ -1,0 +1,30 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: python:3-alpine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same script as the local test command, with pipefail so that a
+      # failure ahead of `| tail -1` fails the job.
+      - name: Lua tests (LuaJIT and Lua 5.1), log checks, parse check
+        shell: sh
+        run: |
+          set -eo pipefail
+          apk add -q luajit lua5.1 lua5.1-socket zlib libjpeg-turbo libturbojpeg
+          pip -q install pytest 2>/dev/null
+          luajit tests/test_comicfit.lua | tail -1
+          lua5.1 tests/test_comicfit.lua | tail -1
+          python -m pytest tests -q | tail -1
+          for f in *.lua; do luajit -bl "$f" >/dev/null || { echo "PARSE FAIL $f"; exit 1; }; done
