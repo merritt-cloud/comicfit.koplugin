@@ -6078,6 +6078,148 @@ do
         end
         assert(found, "logged")
     end)
+    test("opds: wrap passes a non-matching download to the original with the same arguments", function()
+        local h = makeHook("builtin")
+        local real = assert(opds.wrap(h.original, h.ctx, false))
+        local cb = h.cb().fn
+        h.browser.file_downloaded_callback = cb
+        local r1, r2 = real(h.browser, "/dl/a.epub", URL, USER, PASS, cb)
+        eq(r1, "orig"); eq(r2, 2)
+        eq(#h.calls, 1); eq(#h.fits, 0)
+        sameArgs(h.calls[1], { n = 6, h.browser, "/dl/a.epub", URL, USER, PASS, cb })
+    end)
+
+    test("opds: wrap queues a matching download, like installBuiltin does", function()
+        local h = makeHook("builtin")
+        local real = assert(opds.wrap(h.original, h.ctx, false))
+        local cb = h.cb()
+        h.browser.file_downloaded_callback = cb.fn
+        eq(real(h.browser, "/dl/a.cbz", URL, USER, PASS, cb.fn), true)
+        h.clock.drain()
+        eq(#h.calls, 0); eq(#h.fits, 1); eq(h.fits[1].opts.dest_path, "/dl/a.cbz")
+        eq(h.kinds(), "queued")
+        eq(opds.MARK, "_comicfit_original")
+    end)
+
+    test("opds: wrap refuses a ctx without a queue or fit, with a reason", function()
+        local f = function() end
+        local w, why = opds.wrap(f, {}, false)
+        eq(w, nil); eq(why, "no queue or fit")
+        w, why = opds.wrap(f, { queue = {}, fit = "no" }, true)
+        eq(w, nil); eq(why, "no queue or fit")
+        w, why = opds.wrap(f, nil, false)
+        eq(w, nil); eq(why, "no queue or fit")
+    end)
+end
+
+-- main.lua loads none of our modules at start; each loads on first use
+do
+    local function loadedOurs()
+        local out = {}
+        for k in pairs(package.loaded) do
+            if type(k) == "string" and k:match("^cf_") then out[#out + 1] = k end
+        end
+        table.sort(out)
+        return table.concat(out, ",")
+    end
+
+    test("main.lua: loads no cf_* module at load or in init, and each loads on first use", function()
+        local STUBS = { "device", "ui/network/manager", "ui/uimanager", "ui/widget/container/widgetcontainer",
+                        "logger", "gettext", "ffi/util", "opdsbrowser", "core.download_manager",
+                        "services.local_library_index" }
+        local saved_loaded, saved_preload = {}, {}
+        for k, v in pairs(package.loaded) do
+            if type(k) == "string" and k:match("^cf_") then saved_loaded[k] = v; package.loaded[k] = nil end
+        end
+        for _, k in ipairs(STUBS) do
+            saved_loaded[k] = package.loaded[k]; package.loaded[k] = nil
+            saved_preload[k] = package.preload[k]
+        end
+        local saved_path, saved_G = package.path, G_reader_settings
+        local function restore()
+            package.path = saved_path
+            G_reader_settings = saved_G
+            for k in pairs(package.loaded) do
+                if type(k) == "string" and k:match("^cf_") then package.loaded[k] = nil end
+            end
+            for k, v in pairs(saved_loaded) do package.loaded[k] = v end
+            for _, k in ipairs(STUBS) do package.preload[k] = saved_preload[k] end
+        end
+
+        local ok, err = pcall(function()
+            local calls = { builtin = {}, plus = {} }
+            local Browser = { downloadFile = function(...)
+                calls.builtin[#calls.builtin + 1] = { n = select("#", ...), ... }
+                return "b-orig"
+            end }
+            local DM = {
+                checkDownloadFile = function() end, saveCatalogMetadata = function() end,
+                downloadFile = function(...)
+                    calls.plus[#calls.plus + 1] = { n = select("#", ...), ... }
+                    return "p-orig"
+                end,
+            }
+            local original_b, original_p = Browser.downloadFile, DM.downloadFile
+            local function preload(name, value) package.preload[name] = function() return value end end
+            local quiet = function() end
+            preload("device", { hasColorScreen = function() return false end })
+            preload("ui/network/manager", { isOnline = function() return true end })
+            preload("ui/uimanager", { nextTick = quiet, scheduleIn = quiet, show = quiet, close = quiet,
+                                      isWidgetShown = function() return false end })
+            preload("ui/widget/container/widgetcontainer", { extend = function(self, o)
+                o.extend = self.extend
+                return setmetatable(o, { __index = self })
+            end })
+            preload("logger", { info = quiet, warn = quiet, err = quiet, dbg = quiet })
+            preload("gettext", function(x) return x end)
+            preload("ffi/util", { template = function(str) return str end })
+            preload("opdsbrowser", Browser)
+            preload("core.download_manager", DM)
+            package.preload["services.local_library_index"] = function() error("not installed") end
+            G_reader_settings = { readSetting = function() return nil end, saveSetting = quiet }
+
+            -- The loader: the folder is on package.path only while main.lua runs.
+            local dir = here .. "/.."
+            package.path = dir .. "/?.lua;" .. saved_path
+            local plugin = assert(loadfile(dir .. "/main.lua"))()
+            package.path = saved_path
+            plugin.path = dir
+            eq(loadedOurs(), "", "after load")
+
+            local registered, rows = 0, 0
+            local inst = setmetatable({ ui = {
+                menu = { registerToMainMenu = function() registered = registered + 1 end },
+                addFileDialogButtons = function() rows = rows + 1 end,
+            } }, { __index = plugin })
+            inst:init()
+            eq(registered, 1); eq(rows, 1)
+            eq(loadedOurs(), "", "after init")
+            assert(Browser.downloadFile ~= original_b, "built-in replaced")
+            assert(DM.downloadFile ~= original_p, "Plus replaced")
+
+            local cb, url = function() end, "https://x.example/a"
+            eq(Browser.downloadFile(Browser, "/dl/a.epub", url, "u", "p", cb), "b-orig")
+            eq(DM.downloadFile(Browser, "/dl/a.epub", url, "u", "p", cb, { k = 1 }), "p-orig")
+            eq(#calls.builtin, 1); eq(#calls.plus, 1)
+            local b, p = calls.builtin[1], calls.plus[1]
+            eq(b.n, 6); eq(b[1], Browser); eq(b[2], "/dl/a.epub"); eq(b[3], url); eq(b[4], "u"); eq(b[5], "p"); eq(b[6], cb)
+            eq(p.n, 7); eq(p[2], "/dl/a.epub"); eq(p[7].k, 1)
+            eq(loadedOurs(), "", "after non-cbz downloads")
+
+            inst:onSuspend(); inst:onNetworkDisconnected()
+            eq(loadedOurs(), "", "after suspend and disconnect")
+
+            eq(inst:wants("a.cbz"), true)
+            assert(package.loaded["cf_settings"], "cf_settings loaded by wants")
+            assert(not package.loaded["cf_opds"], "cf_opds not loaded yet")
+
+            eq(Browser.downloadFile(Browser, "/dl/b.CBZ", url, "u", "p", cb), "b-orig")
+            assert(package.loaded["cf_opds"], "cf_opds loaded by a .cbz download")
+            eq(#calls.builtin, 2, "a callback that is not the browser's goes to the original")
+        end)
+        restore()
+        if not ok then error(err, 0) end
+    end)
 end
 
 -- END TESTS

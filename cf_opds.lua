@@ -274,6 +274,26 @@ local function makeWrapper(original, ctx, is_plus)
     end
 end
 
+M.MARK = MARK
+
+local function badCtx(ctx)
+    if type(ctx) ~= "table" or type(ctx.queue) ~= "table" or type(ctx.fit) ~= "function" then
+        return "no queue or fit"
+    end
+end
+
+-- The wrapper install() puts in place of `original`, for a caller that does
+-- the replacing itself (main.lua, which installs a trampoline at start-up and
+-- builds this on the first .cbz). nil and the reason when ctx is no good.
+function M.wrap(original, ctx, is_plus)
+    local why = badCtx(ctx)
+    if why then
+        logTo(ctx, "wrap off: " .. why)
+        return nil, why
+    end
+    return makeWrapper(original, ctx, is_plus)
+end
+
 local function install(t, ctx, name, is_plus)
     if type(t) == "table" and t[MARK] ~= nil then return true end
     local why
@@ -283,8 +303,8 @@ local function install(t, ctx, name, is_plus)
         why = "no downloadFile"
     elseif type(t.downloadFile) ~= "function" then
         why = "downloadFile is not a function"
-    elseif type(ctx) ~= "table" or type(ctx.queue) ~= "table" or type(ctx.fit) ~= "function" then
-        why = "no queue or fit"
+    else
+        why = badCtx(ctx)
     end
     if why then
         logTo(ctx, name .. " hook off: " .. why)

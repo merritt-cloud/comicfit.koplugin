@@ -46,42 +46,109 @@ local logger = require("logger")
 local _ = require("gettext")
 local T = require("ffi/util").template
 
--- KOReader puts this folder at the front of package.path only while this
--- file loads, so every module of ours is required here, at the top.
-local cf_settings = require("cf_settings")
-local cf_fit = require("cf_fit")
-require("cf_job")
-local cf_state = require("cf_state")
-local cf_queue = require("cf_queue")
-local cf_local = require("cf_local")
-local cf_opds = require("cf_opds")
+-- Nothing of ours is loaded here: each cf_* module loads on its first real
+-- use, so Comic Fit adds almost nothing to KOReader's start.
+--
+-- KOReader puts this folder on package.path only while it loads this file,
+-- then takes it off and sets .path on the table returned below. A later
+-- require("cf_fit") would fail, so need() puts the folder back for the
+-- length of the require. The modules' own top-level requires of each other
+-- run inside that window.
+local ComicFit
+local PLUGIN_DIR = (debug.getinfo(1, "S").source or ""):match("^@(.*)[/\\][^/\\]*$")
+
+local function need(name)
+    local m = package.loaded[name]
+    if m ~= nil then return m end
+    local dir = (ComicFit and ComicFit.path) or PLUGIN_DIR
+    if not dir then return require(name) end
+    local old = package.path
+    package.path = dir .. "/?.lua;" .. old
+    local ok, res = pcall(require, name)
+    package.path = old
+    if not ok then error(res, 0) end
+    return res
+end
 
 -- Every line main.lua writes to KOReader's log leaves through one of these
 -- two, which scrub it (cf_state.scrubLog). Lines from cf_fit, cf_queue and
 -- cf_opds were scrubbed there already; scrubbing them again changes nothing.
+-- If cf_state cannot load, nothing is logged rather than something unscrubbed.
 local function logInfo(msg)
-    pcall(logger.info, cf_state.scrubLog(tostring(msg)))
+    local ok, state = pcall(need, "cf_state")
+    if not ok then return end
+    pcall(logger.info, state.scrubLog(tostring(msg)))
 end
 
 local function logWarn(msg)
-    pcall(logger.warn, cf_state.scrubLog(tostring(msg)))
+    local ok, state = pcall(need, "cf_state")
+    if not ok then return end
+    pcall(logger.warn, state.scrubLog(tostring(msg)))
 end
 
 local function log(msg)
     logInfo("comicfit: " .. tostring(msg))
 end
--- The widgets: if a later KOReader breaks one, Comic Fit's own ways in stay
--- off, and fit and wants still work for other plugins.
-local has_ui, cf_ui = pcall(require, "cf_ui")
-if not has_ui then
-    logWarn("comicfit: no UI: " .. tostring(cf_ui))
-    cf_ui = nil
+
+-- One queue per Lua state (cf_queue.shared), so it carries on across the
+-- file manager <-> reader switch.
+local busy
+local function sharedQueue()
+    return need("cf_queue").shared{
+        defer = function(fn, seconds) UIManager:scheduleIn(seconds or 0, fn) end,
+        busy = busy,
+        log = logInfo,
+    }
+end
+
+-- The widgets (cf_ui), loaded on first use: if a later KOReader breaks one,
+-- Comic Fit's own ways in stay quiet, and fit and wants still work for other
+-- plugins. Returns nil for good once loading has failed (logged once).
+local ui_mod
+local function ui()
+    if ui_mod ~= nil then return ui_mod or nil end
+    local ok, res = pcall(need, "cf_ui")
+    if not ok then
+        ui_mod = false
+        logWarn("comicfit: no UI: " .. tostring(res))
+        return nil
+    end
+    ui_mod = res
+    local okq, qerr = pcall(function() res.setQueue(sharedQueue()) end)
+    if not okq then log("progress box queue: " .. tostring(qerr)) end
+    return res
+end
+
+-- Notes and events for the person; without the UI they go to the log.
+local function notify(kind, info)
+    local u = ui()
+    if u then return u.notify(kind, info) end
+    log("no UI for " .. tostring(kind))
+end
+
+local function note(text)
+    local u = ui()
+    if u then return u.note(text) end
+    log("note: " .. tostring(text))
+end
+
+local function nameOf(path)
+    local u = ui()
+    if u then return u.nameOf(path) end
+    return type(path) == "string" and (path:match("([^/]*)$") or path) or "?"
+end
+
+-- The fit for `key` has ended. Only an already loaded UI can have a box.
+local function uiEnded(key)
+    if package.loaded["cf_ui"] == nil then return end
+    local u = ui()
+    if u then pcall(u.ended, key) end
 end
 
 local SETTINGS_KEY = "comicfit"
 local OPDS_KEY = "comicfit_opds"
 
-local ComicFit = WidgetContainer:extend{
+ComicFit = WidgetContainer:extend{
     name = "comicfit",
     is_doc_only = false,
     -- The version of the call other plugins use (wants, fit and the handle).
@@ -113,12 +180,12 @@ local function screenIsColor()
 end
 
 local function effective()
-    return cf_settings.effective(saved(), screenIsColor())
+    return need("cf_settings").effective(saved(), screenIsColor())
 end
 
 -- Saves one setting through cf_settings.update, which refuses bad values.
 local function set(key, value)
-    local new = cf_settings.update(saved(), key, value)
+    local new = need("cf_settings").update(saved(), key, value)
     if new then G_reader_settings:saveSetting(SETTINGS_KEY, new) end
 end
 
@@ -131,7 +198,7 @@ function ComicFit:isEnabled()
 end
 
 function ComicFit:wants(filename)
-    return cf_settings.wants(saved(), filename)
+    return need("cf_settings").wants(saved(), filename)
 end
 
 local fit_env = {
@@ -145,18 +212,20 @@ local fit_env = {
 --          number, on_progress(bytes_done, bytes_total), on_done(path, reason) }
 -- Returns a handle at once; handle:cancel(). See cf_fit.fit.
 function ComicFit:fit(opts)
-    return cf_fit.fit(opts, fit_env)
+    return need("cf_fit").fit(opts, fit_env)
 end
 
 -- The device is going to sleep: every running job stops with "suspended"
 -- and keeps its work folder; a later fit resumes it.
 function ComicFit:onSuspend()
-    cf_fit.suspendAll()
+    local cf_fit = package.loaded["cf_fit"]
+    if cf_fit then cf_fit.suspendAll() end   -- not loaded: nothing can be running
 end
 
 -- Wifi went down: every running job stops with "offline".
 function ComicFit:onNetworkDisconnected()
-    cf_fit.offlineAll()
+    local cf_fit = package.loaded["cf_fit"]
+    if cf_fit then cf_fit.offlineAll() end
 end
 
 ------------------------------------------------------------------------
@@ -177,21 +246,14 @@ local function track(h)
 end
 
 -- True while a fit the queue did not start (another plugin's) is running.
-local function busy()
+-- Not loaded: nothing is running.
+function busy()
+    local cf_fit = package.loaded["cf_fit"]
+    if not cf_fit then return false end
     for _, h in pairs(cf_fit.running) do
         if not ours[h] then return true end
     end
     return false
-end
-
--- One queue per Lua state (cf_queue.shared), so it carries on across the
--- file manager <-> reader switch.
-local function sharedQueue()
-    return cf_queue.shared{
-        defer = function(fn, seconds) UIManager:scheduleIn(seconds or 0, fn) end,
-        busy = busy,
-        log = logInfo,
-    }
 end
 
 -- The OPDS hook's canFit. The engine never makes a folder.
@@ -234,7 +296,7 @@ local function plusCanFit(DownloadManager)
         local ok, dir = pcall(DownloadManager.getCurrentDownloadDir, browser)
         if ok and type(dir) == "string" then bases[#bases + 1] = dir end
         for _, base in ipairs(bases) do
-            if isDir(base) and cf_opds.isUnder(base, local_path) then
+            if isDir(base) and need("cf_opds").isUnder(base, local_path) then
                 local made, err = require("util").makePath(folder)
                 if not made then log("could not make the folder: " .. tostring(err)) end
                 return made and isDir(folder) or false
@@ -250,7 +312,7 @@ local function opdsFit(opts)
     local key = opts.dest_path
     local on_done = opts.on_done
     opts.on_done = function(path, reason)
-        pcall(cf_ui.ended, key)
+        uiEnded(key)
         if on_done then return on_done(path, reason) end
     end
     return track(ComicFit.fit(ComicFit, opts))
@@ -299,49 +361,109 @@ end
 
 local hooks_installed = false
 
+-- The two OPDS download functions are replaced at start-up by a trampoline.
+-- A download that cannot be a .cbz (Comic Fit only ever fits names ending in
+-- .cbz: cf_settings.wants) goes straight to the original, loading nothing.
+-- The first .cbz builds the real wrapper (cf_opds.wrap) and uses it from then
+-- on. The mark is the one cf_opds sets (cf_opds.MARK).
+local MARK = "_comicfit_original"
+local pending_status
+
+local function flushStatus()
+    if pending_status then
+        local line = pending_status
+        pending_status = nil
+        log("OPDS hooks: " .. line)
+    end
+end
+
+-- Returns true when t is hooked (now or before).
+local function installTrampoline(t, is_plus, makeCtx)
+    if t[MARK] ~= nil then return true end
+    local original = t.downloadFile
+    t[MARK] = original
+    local real, failed
+    t.downloadFile = function(...)
+        local local_path = select(2, ...)
+        if failed or type(local_path) ~= "string" or local_path:lower():sub(-4) ~= ".cbz" then
+            return original(...)
+        end
+        if not real then
+            local ok, wrapper, why = pcall(function()
+                return need("cf_opds").wrap(original, makeCtx(), is_plus)
+            end)
+            if not ok or not wrapper then
+                failed = true
+                logWarn("comicfit: OPDS hook off: " .. tostring(ok and why or wrapper))
+                return original(...)
+            end
+            real = wrapper
+            flushStatus()
+        end
+        return real(...)
+    end
+    return true
+end
+
 -- Wraps the OPDS downloads, once per Lua state; says in the log which hooks
--- are on.
-local function installOpdsHooks(queue)
+-- are on (at start only when something is unexpected, else on first use).
+local function installOpdsHooks()
     if hooks_installed then return end
     hooks_installed = true
-    local ctx = {
-        enabled = opdsEnabled,
-        wants = function(path) return ComicFit.wants(ComicFit, path) end,
-        fit = opdsFit,
-        queue = queue,
-        browserOpen = browserOpen,
-        canFit = canFit,
-        notify = cf_ui.notify,
-        log = logInfo,
-    }
+    local function baseCtx()
+        return {
+            enabled = opdsEnabled,
+            wants = function(path) return ComicFit.wants(ComicFit, path) end,
+            fit = opdsFit,
+            queue = sharedQueue(),
+            browserOpen = browserOpen,
+            canFit = canFit,
+            notify = notify,
+            log = logInfo,
+        }
+    end
     local status = {}
+    local unexpected = false
+    local function say(name, on, why)
+        local text = name .. " " .. (on and "on" or "off (" .. tostring(why) .. ")")
+        status[#status + 1] = text
+        if not on and why ~= "not loaded" then unexpected = true end
+    end
 
     local ok_b, Browser = pcall(require, "opdsbrowser")
-    if ok_b and type(Browser) == "table" then
-        local ok, on, why = pcall(cf_opds.installBuiltin, Browser, ctx)
-        status[#status + 1] = "built-in " .. ((ok and on) and "on"
-            or "off (" .. tostring(ok and why or on) .. ")")
+    if not (ok_b and type(Browser) == "table") then
+        say("built-in", false, "not loaded")
+    elseif Browser[MARK] == nil and Browser.downloadFile == nil then
+        say("built-in", false, "no downloadFile")
+    elseif Browser[MARK] == nil and type(Browser.downloadFile) ~= "function" then
+        say("built-in", false, "downloadFile is not a function")
     else
-        status[#status + 1] = "built-in off (not loaded)"
+        local ok, on = pcall(installTrampoline, Browser, false, baseCtx)
+        say("built-in", ok and on, on)
     end
 
     local ok_p, DownloadManager = pcall(require, "core.download_manager")
-    if ok_p and type(DownloadManager) == "table"
+    if not (ok_p and type(DownloadManager) == "table"
         and type(DownloadManager.checkDownloadFile) == "function"
-        and type(DownloadManager.saveCatalogMetadata) == "function" then
-        local ok_l, LocalLibrary = pcall(require, "services.local_library_index")
-        local plus_ctx = {}
-        for k, v in pairs(ctx) do plus_ctx[k] = v end
-        plus_ctx.plus = plusSteps(DownloadManager, ok_l and LocalLibrary or nil)
-        plus_ctx.canFit = plusCanFit(DownloadManager)
-        local ok, on, why = pcall(cf_opds.installPlus, DownloadManager, plus_ctx)
-        status[#status + 1] = "OPDS Plus " .. ((ok and on) and "on"
-            or "off (" .. tostring(ok and why or on) .. ")")
+        and type(DownloadManager.saveCatalogMetadata) == "function") then
+        say("OPDS Plus", false, "not loaded")
+    elseif DownloadManager[MARK] == nil and DownloadManager.downloadFile == nil then
+        say("OPDS Plus", false, "no downloadFile")
+    elseif DownloadManager[MARK] == nil and type(DownloadManager.downloadFile) ~= "function" then
+        say("OPDS Plus", false, "downloadFile is not a function")
     else
-        status[#status + 1] = "OPDS Plus off (not loaded)"
+        local ok, on = pcall(installTrampoline, DownloadManager, true, function()
+            local ok_l, LocalLibrary = pcall(require, "services.local_library_index")
+            local plus_ctx = baseCtx()
+            plus_ctx.plus = plusSteps(DownloadManager, ok_l and LocalLibrary or nil)
+            plus_ctx.canFit = plusCanFit(DownloadManager)
+            return plus_ctx
+        end)
+        say("OPDS Plus", ok and on, on)
     end
 
-    log("OPDS hooks: " .. table.concat(status, ", "))
+    pending_status = table.concat(status, ", ")
+    if unexpected then flushStatus() end
 end
 
 -- Replaces the original with the fitted copy through the file manager's own
@@ -353,16 +475,16 @@ local function replaceOriginal(original, fitted)
     local ReaderUI = require("apps/reader/readerui")
     local reader = ReaderUI.instance
     if reader and reader.document and reader.document.file == original then
-        cf_ui.note(T(_("%1 is open, so both files were kept."), cf_ui.nameOf(original)))
+        note(T(_("%1 is open, so both files were kept."), nameOf(original)))
         return
     end
     local lfs = require("libs/libkoreader-lfs")
     local function exists(p) return lfs.attributes(p, "mode") ~= nil end
     local function failed()
         if exists(original) and exists(fitted) then
-            cf_ui.note(T(_("Could not replace %1. Both files were kept."), cf_ui.nameOf(original)))
+            note(T(_("Could not replace %1. Both files were kept."), nameOf(original)))
         else
-            cf_ui.note(T(_("Could not replace %1."), cf_ui.nameOf(original)))
+            note(T(_("Could not replace %1."), nameOf(original)))
         end
     end
     local aside
@@ -402,8 +524,8 @@ local function replaceOriginal(original, fitted)
     if not ok_move then log("replace: " .. tostring(moved)) end
     if exists(original) then
         -- The fitted copy got the original's name before a later step failed.
-        cf_ui.note(T(_("%1 was replaced, but not every step finished. The original is kept as %2."),
-            cf_ui.nameOf(original), cf_ui.nameOf(aside)))
+        note(T(_("%1 was replaced, but not every step finished. The original is kept as %2."),
+            nameOf(original), nameOf(aside)))
         return
     end
     local restored, rerr = os.rename(aside, original)
@@ -411,8 +533,8 @@ local function replaceOriginal(original, fitted)
         failed()
     else
         log("replace: could not put the original back: " .. tostring(rerr))
-        cf_ui.note(T(_("Could not replace %1. The original is now named %2."),
-            cf_ui.nameOf(original), cf_ui.nameOf(aside)))
+        note(T(_("Could not replace %1. The original is now named %2."),
+            nameOf(original), nameOf(aside)))
     end
 end
 
@@ -424,15 +546,15 @@ end
 -- A local fit has ended: path is the fitted file, or nil and a reason.
 local function localDone(original, path, reason)
     if not path then
-        local what = cf_opds.decide(reason)
+        local what = need("cf_opds").decide(reason)
         if what == "none" then
-            cf_ui.notify("cancelled", { path = original })
+            notify("cancelled", { path = original })
         elseif what == "paused" then
-            cf_ui.notify("paused", { path = original, reason = reason })
+            notify("paused", { path = original, reason = reason })
         elseif what == "space" then
-            cf_ui.notify("space", { path = original })
+            notify("space", { path = original })
         else
-            cf_ui.notify("failed", { path = original, reason = reason })
+            notify("failed", { path = original, reason = reason })
         end
         return
     end
@@ -443,15 +565,20 @@ local function localDone(original, path, reason)
         refreshFileManager()
         return
     end
-    if cf_local.outcome(original_size, fitted_size) == "already_fits" then
+    if need("cf_local").outcome(original_size, fitted_size) == "already_fits" then
         os.remove(path)
-        cf_ui.note(T(_("%1 already fits this screen. The fitted copy was removed."),
-            cf_ui.nameOf(original)))
+        note(T(_("%1 already fits this screen. The fitted copy was removed."),
+            nameOf(original)))
         refreshFileManager()
         return
     end
     refreshFileManager()
-    cf_ui.offerReplace(original, path, { original = original_size, fitted = fitted_size },
+    local u = ui()
+    if not u then
+        log("no UI to offer replacing; both files kept")
+        return
+    end
+    u.offerReplace(original, path, { original = original_size, fitted = fitted_size },
         function(choice)
             if choice == "replace" then replaceOriginal(original, path) end
             refreshFileManager()
@@ -465,20 +592,20 @@ local function fitLocal(original)
         key = original,
         needs_network = false,   -- a Wi-Fi drop leaves it queued
         start = function(report)
-            return track(cf_local.fit(original, fit_env, {
+            return track(need("cf_local").fit(original, fit_env, {
                 on_progress = function(bytes_done, bytes_total)
-                    cf_ui.notify("progress", { path = original,
+                    notify("progress", { path = original,
                         bytes_done = bytes_done, bytes_total = bytes_total })
                 end,
                 on_done = function(path, reason)
-                    pcall(cf_ui.ended, original)
+                    uiEnded(original)
                     report(path, reason)
                 end,
             }))
         end,
         done = function(path, reason) localDone(original, path, reason) end,
     }
-    cf_ui.notify("queued", { path = original, position = position })
+    notify("queued", { path = original, position = position })
 end
 
 -- The file manager's long-press row: "Fit to this screen" on a .cbz.
@@ -502,15 +629,20 @@ local function fileDialogRow(fm)
     end
 end
 
--- Sets up the queue, the progress box, the long-press row (file manager
+-- Sets up the progress box (if any), the long-press row (file manager
 -- only) and the OPDS hooks (once per Lua state). Each part on its own: one
 -- failing leaves the others, and fit and wants, working.
 function ComicFit:installHooks()
-    if not cf_ui then return end
-    local queue = sharedQueue()
-    cf_ui.setQueue(queue)
-    local ok, err = pcall(cf_ui.attach)
-    if not ok then log("progress box: " .. tostring(err)) end
+    -- A new file manager or reader is starting: close the progress box left
+    -- under it. If cf_ui was never loaded there is no box.
+    local ok, err = true, nil
+    if package.loaded["cf_ui"] ~= nil then
+        ok, err = pcall(function()
+            local u = ui()
+            if u then u.attach() end
+        end)
+        if not ok then log("progress box: " .. tostring(err)) end
+    end
 
     -- Only the file manager has addFileDialogButtons; the reader has none.
     if type(self.ui.addFileDialogButtons) == "function" then
@@ -518,7 +650,7 @@ function ComicFit:installHooks()
         if not ok then log("file dialog row: " .. tostring(err)) end
     end
 
-    ok, err = pcall(installOpdsHooks, queue)
+    ok, err = pcall(installOpdsHooks)
     if not ok then log("OPDS hooks: " .. tostring(err)) end
 end
 
@@ -540,7 +672,7 @@ function ComicFit:menuItems()
     local function on() return effective().enabled end
 
     local size_items = {}
-    for _, size in ipairs(cf_settings.SIZES) do
+    for _, size in ipairs(need("cf_settings").SIZES) do
         size_items[#size_items + 1] = {
             text = sizeText(size),
             radio = true,
@@ -643,8 +775,10 @@ function ComicFit:menuItems()
         },
         {
             text = _("Fits in progress"),
-            enabled_func = function() return cf_ui ~= nil end,
-            callback = function() cf_ui.showProgress() end,
+            callback = function()
+                local u = ui()
+                if u then u.showProgress() else log("no UI to show the progress") end
+            end,
         },
     }
 end

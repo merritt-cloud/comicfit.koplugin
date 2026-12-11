@@ -11,3 +11,4 @@ First release as a plugin of its own.
 - One fit runs at a time; others wait in a queue. Progress can be hidden and shown again from the menu.
 - A call that other plugins can use to fit a comic they download.
 - Refuses redirects that change the scheme, and limits how much a crafted file can make it fetch, hold in memory or write.
+- Loads its code on first use, so it adds almost nothing to KOReader's start.
